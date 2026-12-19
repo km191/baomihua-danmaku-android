@@ -42,7 +42,7 @@ import java.util.List;
  */
 public final class PanelActivity extends Activity {
 
-    public static final String VERSION = "1.35";
+    public static final String VERSION = "1.36";
 
     private static final int REQ_OVERLAY = 1001;
     private static final int REQ_NOTIFICATIONS = 1002;
@@ -628,6 +628,21 @@ public final class PanelActivity extends Activity {
                 applyToService(true);
             }
         });
+        card.addView(Ui.switchRow(this, "自动调速", prefs.settings().adaptiveSpeed,
+                "密集时加快、稀疏时放慢（0.75×–1.5×），减少重叠与丢弹幕",
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(android.widget.CompoundButton buttonView,
+                                                 boolean isChecked) {
+                        prefs.updateSetting(new Prefs.SettingEdit() {
+                            @Override
+                            public void apply(com.baomihua.danmaku.core.Settings s) {
+                                s.adaptiveSpeed = isChecked;
+                            }
+                        });
+                        applyToService(true);
+                    }
+                }));
         addSlider(card, "不透明度", 0.15f, 1f, 0.05f, "", prefs.settings().opacity,
                 new Ui.OnValue() {
                     @Override

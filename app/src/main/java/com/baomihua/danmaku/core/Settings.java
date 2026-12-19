@@ -18,6 +18,8 @@ public final class Settings {
     public int fontSp = 22;
     /** 速度倍率。 */
     public float speed = 1.0f;
+    /** 自动调速：密集时加快、稀疏时放慢（0.75×–1.5×）。 */
+    public boolean adaptiveSpeed = true;
     /** 不透明度 0~1。 */
     public float opacity = 1.0f;
     /** 描边宽度，单位 dp。 */
@@ -65,6 +67,7 @@ public final class Settings {
         m.put("maxRows", maxRows);
         m.put("fontSp", fontSp);
         m.put("speed", speed);
+        m.put("adaptiveSpeed", adaptiveSpeed);
         m.put("opacity", opacity);
         m.put("strokeDp", strokeDp);
         m.put("shadow", shadow);
@@ -99,6 +102,7 @@ public final class Settings {
         s.maxRows = clampInt((int) MiniJson.lng(m, "maxRows", s.maxRows), 1, 30);
         s.fontSp = clampInt((int) MiniJson.lng(m, "fontSp", s.fontSp), 10, 48);
         s.speed = clampFloat((float) asDouble(m.get("speed"), s.speed), 0.3f, 3f);
+        s.adaptiveSpeed = MiniJson.bool(m, "adaptiveSpeed", s.adaptiveSpeed);
         s.opacity = clampFloat((float) asDouble(m.get("opacity"), s.opacity), 0.15f, 1f);
         s.strokeDp = clampFloat((float) asDouble(m.get("strokeDp"), s.strokeDp), 0f, 4f);
         s.shadow = clampFloat((float) asDouble(m.get("shadow"), s.shadow), 0f, 1f);

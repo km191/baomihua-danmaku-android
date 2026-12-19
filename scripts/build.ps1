@@ -27,10 +27,10 @@ $resCompiled = "$build\res.zip"
 $baseApk = "$build\base.apk"
 $unsigned = "$build\unsigned.apk"
 $aligned = "$build\aligned.apk"
-$outApk = "dist\DanmuCompanion-1.35.apk"
+$outApk = "dist\DanmuCompanion-1.36.apk"
 
-$versionName = "1.35"
-$versionCode = 12
+$versionName = "1.36"
+$versionCode = 13
 
 if (Test-Path $build) { Remove-Item $build -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$build\gen", "$build\classes", "$build\dex", "dist" | Out-Null

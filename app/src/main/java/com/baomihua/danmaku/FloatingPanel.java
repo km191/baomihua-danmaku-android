@@ -274,6 +274,16 @@ final class FloatingPanel {
                 host.onSettingsChanged(settings);
             }
         });
+        box.addView(Ui.switchRow(context, "自动调速", settings.adaptiveSpeed,
+                "密集时加快、稀疏时放慢（0.75×–1.5×）",
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(android.widget.CompoundButton buttonView,
+                                                 boolean isChecked) {
+                        settings.adaptiveSpeed = isChecked;
+                        host.onSettingsChanged(settings);
+                    }
+                }));
         addSlider(box, "不透明度", 0.15f, 1f, 0.05f, "", settings.opacity, new Ui.OnValue() {
             @Override
             public void onValue(float value) {

@@ -9,6 +9,7 @@ import com.baomihua.danmaku.core.MatchScorer;
 import com.baomihua.danmaku.core.MiniJson;
 import com.baomihua.danmaku.core.OemProfile;
 import com.baomihua.danmaku.core.PlaybackGate;
+import com.baomihua.danmaku.core.PlaybackSync;
 import com.baomihua.danmaku.core.RegionMath;
 import com.baomihua.danmaku.core.Models;
 import com.baomihua.danmaku.core.Settings;
@@ -43,6 +44,8 @@ public final class CoreTests {
         engineSeek();
         engineMergingAndOffset();
         engineRows();
+        engineAdaptive();
+        playbackSync();
         apiClient();
         oemProfile();
         regionMath();
@@ -597,6 +600,179 @@ public final class CoreTests {
         engine.applyConfig(cfg);
         check("行数: 放不下时取最大可用行数", engine.laneCount() <= 5,
                 String.valueOf(engine.laneCount()));
+    }
+
+    // ------------------------------------------------------------ 自动调速
+
+    private static DanmakuEngine adaptiveEngine(boolean adaptive) {
+        DanmakuEngine engine = new DanmakuEngine(new FakeMeasurer());
+        DanmakuEngine.Config cfg = engine.config();
+        cfg.fontPx = 40f;
+        cfg.scaleWithViewport = false;
+        cfg.maxRows = 12;
+        cfg.speed = 1f;
+        cfg.mergeDuplicates = false;
+        cfg.adaptiveSpeed = adaptive;
+        engine.setViewport(1000, 1080);
+        engine.applyConfig(cfg);
+        return engine;
+    }
+
+    /** 跑一段密集弹幕，返回 {dropped, 同轨重叠次数}。 */
+    private static int[] runBurst(boolean adaptive) {
+        DanmakuEngine engine = adaptiveEngine(adaptive);
+        List<Danmaku> list = new ArrayList<>();
+        String[] texts = {"哈哈哈", "前方高能预警", "这个作画太强了", "泪目", "666", "名场面"};
+        for (int i = 0; i < 500; i++) {
+            list.add(new Danmaku(i * 40L, texts[i % texts.length] + (i % 9),
+                    Danmaku.MODE_SCROLL, 0xFFFFFF));
+        }
+        engine.load(list);
+        int overlaps = 0;
+        for (long ms = 0; ms <= 20000; ms += 16) {
+            engine.frame(ms);
+            Map<Integer, List<float[]>> lanes = new HashMap<>();
+            for (int i = 0; i < engine.size(); i++) {
+                DanmakuEngine.Sprite s = engine.spriteAt(i);
+                if (s.fixed) {
+                    continue;
+                }
+                float w = new FakeMeasurer().measure(s.text, s.textPx);
+                int lane = Math.round((s.baselineY - s.textPx) / (s.textPx * 1.32f));
+                List<float[]> items = lanes.get(lane);
+                if (items == null) {
+                    items = new ArrayList<>();
+                    lanes.put(lane, items);
+                }
+                for (float[] other : items) {
+                    if (s.x < other[0] + other[1] - 1f && other[0] < s.x + w - 1f) {
+                        overlaps++;
+                    }
+                }
+                items.add(new float[]{s.x, w});
+            }
+        }
+        return new int[]{engine.stats().dropped, overlaps};
+    }
+
+    private static void engineAdaptive() {
+        int[] on = runBurst(true);
+        int[] off = runBurst(false);
+        check("调速: 密集时开启比关闭丢得少", on[0] < off[0],
+                "on=" + on[0] + " off=" + off[0]);
+        check("调速: 密集时同轨不重叠", on[1] == 0, "overlaps=" + on[1]);
+
+        DanmakuEngine dense = adaptiveEngine(true);
+        List<Danmaku> burst = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            burst.add(new Danmaku(i * 50L, "密集弹幕" + i, Danmaku.MODE_SCROLL, 0xFFFFFF));
+        }
+        dense.load(burst);
+        for (long ms = 0; ms <= 2000; ms += 16) {
+            dense.frame(ms);
+        }
+        check("调速: 密集时加速", dense.stats().speedFactor > 1.1f,
+                "speedFactor=" + dense.stats().speedFactor);
+
+        DanmakuEngine sparse = adaptiveEngine(true);
+        List<Danmaku> few = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            few.add(new Danmaku(i * 8000L, "稀疏弹幕" + i, Danmaku.MODE_SCROLL, 0xFFFFFF));
+        }
+        sparse.load(few);
+        for (long ms = 0; ms <= 6000; ms += 16) {
+            sparse.frame(ms);
+        }
+        check("调速: 稀疏时减速", sparse.stats().speedFactor < 0.9f,
+                "speedFactor=" + sparse.stats().speedFactor);
+        check("调速: 速度有下限", sparse.stats().speedFactor >= 0.74f,
+                "speedFactor=" + sparse.stats().speedFactor);
+
+        // 改设置（applyConfig）不清空在屏弹幕的轨道占用
+        DanmakuEngine one = new DanmakuEngine(new FakeMeasurer());
+        DanmakuEngine.Config c = one.config();
+        c.fontPx = 40f;
+        c.scaleWithViewport = false;
+        c.maxRows = 1;
+        c.speed = 1f;
+        c.mergeDuplicates = false;
+        c.adaptiveSpeed = false;
+        one.setViewport(1000, 1000);
+        one.applyConfig(c);
+        List<Danmaku> seq = new ArrayList<>();
+        seq.add(new Danmaku(0, "第一条", Danmaku.MODE_SCROLL, 0xFFFFFF));
+        seq.add(new Danmaku(1800, "第二条", Danmaku.MODE_SCROLL, 0xFFFFFF));
+        seq.add(new Danmaku(2416, "第三条", Danmaku.MODE_SCROLL, 0xFFFFFF));
+        one.load(seq);
+        for (long ms = 0; ms <= 2416; ms += 16) {
+            if (ms == 2400) {
+                one.applyConfig(c); // 模拟用户中途改设置
+            }
+            one.frame(ms);
+        }
+        one.frame(2416);
+        check("调速: 改设置后轨道占用保留", one.size() == 2 && one.stats().dropped == 1,
+                "size=" + one.size() + " dropped=" + one.stats().dropped);
+
+        Settings s = Settings.defaults();
+        check("设置: 自动调速默认开启", s.adaptiveSpeed, "");
+        s.adaptiveSpeed = false;
+        check("设置: 自动调速可持久化", !Settings.fromJson(s.toJson()).adaptiveSpeed, "");
+    }
+
+    // ------------------------------------------------------------ 播放进度校准
+
+    private static void playbackSync() {
+        PlaybackSync sync = new PlaybackSync();
+        PlaybackSync.Result jump = sync.onPlaying(120000L, 1000L);
+        check("同步: 大跳转判为硬同步", jump.hardSync, "");
+        eq("同步: 跳转取整秒中点", 120500L, jump.anchorPos);
+        eq("同步: 整秒中点 +500", 5500L, PlaybackSync.initialAnchor(5000L));
+        eq("同步: 非整秒保持原值", 5432L, PlaybackSync.initialAnchor(5432L));
+
+        // 小抖动不修正
+        sync.reset();
+        long jitterCorrection = 0;
+        for (int i = 0; i < 20; i++) {
+            long predicted = 20000L + i * 400L;
+            long reported = predicted + (i % 2 == 0 ? 80L : -80L);
+            PlaybackSync.Result r = sync.onPlaying(reported, predicted);
+            jitterCorrection += Math.abs(r.correctionMs);
+            check("同步: 抖动不硬同步 #" + i, !r.hardSync, "");
+        }
+        eq("同步: 死区内不修正", 0L, jitterCorrection);
+
+        // 恒定偏差应被逐步修正，且单次修正有上限
+        sync.reset();
+        long predicted = 30000L;
+        long reported = 30600L;
+        long total = 0;
+        for (int i = 0; i < 20; i++) {
+            PlaybackSync.Result r = sync.onPlaying(reported, predicted);
+            check("同步: 持续偏差不硬同步 #" + i, !r.hardSync, "");
+            check("同步: 单次修正有上限 #" + i,
+                    Math.abs(r.correctionMs) <= PlaybackSync.MAX_STEP_MS,
+                    String.valueOf(r.correctionMs));
+            predicted = r.anchorPos + 400L; // 模拟 400ms 轮询间的本地外推
+            reported += 400L;
+            total += r.correctionMs;
+        }
+        check("同步: 持续偏差被逐步修正", total > 300, "总修正=" + total);
+
+        // 整秒量化上报：10 秒后偏差仍有界
+        sync.reset();
+        long truth = 60000L;
+        long local = PlaybackSync.initialAnchor(60000L);
+        for (int i = 0; i < 25; i++) {
+            truth += 400L;
+            local += 400L;
+            long rep = (truth / 1000L) * 1000L;
+            PlaybackSync.Result r = sync.onPlaying(rep, local);
+            check("同步: 量化上报不硬同步 #" + i, !r.hardSync, "");
+            local = r.anchorPos;
+        }
+        check("同步: 整秒量化后偏差有界", Math.abs(local - truth) <= 900L,
+                "local=" + local + " truth=" + truth);
     }
 
     private static void apiClient() {

@@ -94,6 +94,7 @@ public final class DanmakuView extends View implements Choreographer.FrameCallba
         cfg.areaRatio = s.areaRatio();
         cfg.maxRows = s.maxRows;
         cfg.speed = s.speed;
+        cfg.adaptiveSpeed = s.adaptiveSpeed;
         cfg.density = s.density;
         cfg.mergeDuplicates = s.mergeDuplicates;
         cfg.timeOffsetMs = s.timeOffsetMs;

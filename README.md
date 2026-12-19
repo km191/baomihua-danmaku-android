@@ -1,4 +1,4 @@
-# 弹幕伴侣v1.35
+# 弹幕伴侣v1.36
 
 给任意安卓播放器叠加弹幕的悬浮窗工具：读取系统媒体会话识别片名 / 季 / 集，匹配你配置的弹弹play v2 弹幕库，跟随播放进度。
 
@@ -20,7 +20,7 @@
 
 **[下载最新 APK](https://github.com/km191/baomihua-danmaku-android/releases/latest)**（121 KB，已签名，Android 6.0+）
 
-**当前版本：弹幕伴侣v1.35** · [更新记录](CHANGELOG.md) · [OPPO 适配](docs/OPPO-COLOROS.md) · [API 接入](docs/DANDANPLAY-API.md)
+**当前版本：弹幕伴侣v1.36** · [更新记录](CHANGELOG.md) · [OPPO 适配](docs/OPPO-COLOROS.md) · [API 接入](docs/DANDANPLAY-API.md)
 
 ## 功能
 
@@ -34,7 +34,7 @@
 
 ## 下载与安装
 
-1. 从 [Releases](https://github.com/km191/baomihua-danmaku-android/releases/latest) 下载 `DanmuCompanion-1.35.apk`。
+1. 从 [Releases](https://github.com/km191/baomihua-danmaku-android/releases/latest) 下载 `DanmuCompanion-1.36.apk`。
 2. 传到手机安装，允许「安装未知来源应用」。
 3. 使用本地自签名证书，系统可能提示未知开发者。
 
@@ -120,7 +120,7 @@ ColorOS 会限制后台应用。识别到 OPPO / 一加 / realme 时，应用会
 需要 Android SDK（build-tools 34、platform android-34）和 JDK 17+，无需 Gradle：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build.ps1   # dist\DanmuCompanion-1.35.apk
+powershell -ExecutionPolicy Bypass -File scripts/build.ps1   # dist\DanmuCompanion-1.36.apk
 powershell -ExecutionPolicy Bypass -File scripts/test.ps1    # 190 项测试
 ```
 

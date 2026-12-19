@@ -12,6 +12,8 @@ import android.os.SystemClock;
 
 import java.util.List;
 
+import com.baomihua.danmaku.core.PlaybackSync;
+
 /**
  * 播放进度跟踪：对应桌面版的 PlayerSampler。
  *
@@ -30,9 +32,6 @@ import java.util.List;
 public final class PlaybackTracker {
 
     public static final long POLL_MS = 400L;
-
-    /** 偏差超过这个值才认为是用户跳转，直接硬同步。 */
-    private static final long HARD_SYNC_MS = 2500L;
 
     public static final class Snapshot {
         public boolean hasSession;
@@ -75,6 +74,7 @@ public final class PlaybackTracker {
     private float anchorSpeed = 1f;
     private boolean manual;
     private boolean wasPlaying;
+    private final PlaybackSync sync = new PlaybackSync();
 
     private Runnable tick;
     private volatile boolean running;
@@ -136,6 +136,7 @@ public final class PlaybackTracker {
         anchorPlaying = true;
         anchorSpeed = 1f;
         manual = true;
+        sync.reset();
         last.positionMs = anchorPos;
     }
 
@@ -243,13 +244,12 @@ public final class PlaybackTracker {
             if (snapshot.playing) {
                 if (!wasPlaying) {
                     // 开始播放或从暂停恢复：对齐到播放器当前位置
-                    anchorPos = reported;
-                } else if (Math.abs(reported - predicted) > HARD_SYNC_MS) {
-                    // 真正的拖动进度条：硬同步，引擎会跟着清屏重排
-                    anchorPos = reported;
+                    anchorPos = PlaybackSync.initialAnchor(reported);
+                    sync.reset();
                 } else {
-                    // 整秒量化/轻微抖动：保持本地时钟，画面才不会一顿一顿
-                    anchorPos = predicted;
+                    // 正常播放：大跳转硬同步，小偏差平滑修正（不再放任持续偏移）
+                    PlaybackSync.Result result = sync.onPlaying(reported, predicted);
+                    anchorPos = result.anchorPos;
                 }
                 anchorAt = now;
                 anchorPlaying = true;

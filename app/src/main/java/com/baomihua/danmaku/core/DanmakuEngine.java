@@ -12,9 +12,13 @@ import java.util.List;
  *   <li>按时间把弹幕分配到轨道，滚动弹幕不重叠、不追尾；</li>
  *   <li>顶部/底部固定弹幕居中显示；</li>
  *   <li>显示区域、字号、速度、密度、合并重复、时间偏移；</li>
- *   <li>跳转/暂停后的重新同步。</li>
+ *   <li>跳转/暂停后的重新同步；</li>
+ *   <li>按未来一段时间的弹幕密度自动调整滚动速度。</li>
  * </ul>
  * 引擎只算坐标，颜色/描边/阴影/透明度由渲染层负责。
+ *
+ * <p>滚动弹幕的位置用「累计位移」积分，而不是「当前速度 × 已过时间」：
+ * 自动调速时速度会变化，靠积分才能保证弹幕不跳、不重叠、不追尾。
  */
 public final class DanmakuEngine {
 
@@ -26,6 +30,14 @@ public final class DanmakuEngine {
     public static final int DENSITY_SPARSE = 0;
     public static final int DENSITY_NORMAL = 1;
     public static final int DENSITY_DENSE = 2;
+
+    /** 自动调速的前瞻窗口：用未来这段时间的弹幕密度决定当前滚动速度。 */
+    private static final long ADAPT_WINDOW_MS = 4000L;
+    /** 自动调速的平滑时间常数（毫秒）。 */
+    private static final float ADAPT_TAU_MS = 800f;
+    /** 自动调速相对基准速度的上下限。 */
+    private static final float SPEED_MIN_RATIO = 0.75f;
+    private static final float SPEED_MAX_RATIO = 1.5f;
 
     /** 与 Settings 对齐的可调参数。 */
     public static final class Config {
@@ -44,6 +56,8 @@ public final class DanmakuEngine {
         public long fixedDurationMs = 4500L;
         /** 等比缩放基准高度（1080p）。 */
         public float referenceHeightPx = 1080f;
+        /** 自动调速：密集时加快、稀疏时放慢（0.75×–1.5×）。 */
+        public boolean adaptiveSpeed = true;
 
         public Config copy() {
             Config c = new Config();
@@ -60,6 +74,7 @@ public final class DanmakuEngine {
             c.maxTextLength = maxTextLength;
             c.fixedDurationMs = fixedDurationMs;
             c.referenceHeightPx = referenceHeightPx;
+            c.adaptiveSpeed = adaptiveSpeed;
             return c;
         }
     }
@@ -79,10 +94,13 @@ public final class DanmakuEngine {
         public int dropped;
         public int active;
         public int currentIndex;
+        /** 当前滚动速度相对基准速度的倍数（自动调速）。 */
+        public float speedFactor = 1f;
 
         @Override
         public String toString() {
-            return "loaded=" + loaded + " dropped=" + dropped + " active=" + active;
+            return "loaded=" + loaded + " dropped=" + dropped + " active=" + active
+                    + " speedFactor=" + speedFactor;
         }
     }
 
@@ -92,6 +110,9 @@ public final class DanmakuEngine {
         int mode;
         int color;
         int repeat = 1;
+        /** 文本宽度缓存，避免每帧重新测量；fontPx 变化时失效。 */
+        float widthCache;
+        float widthFontPx;
     }
 
     private static final class Active {
@@ -100,14 +121,19 @@ public final class DanmakuEngine {
         int lane;
         float width;
         long spawnMs;
+        /** 固定弹幕的结束时间。 */
         long endMs;
+        /** 滚动弹幕出生时的累计位移；当前位置 = totalTravel - spawnTravel。 */
+        double spawnTravel;
+        /** 投放顺序号，重建轨道占用时用它判断同轨哪条更新。 */
+        long seq;
         boolean fixed;
         boolean reverse;
     }
 
     private static final class Lane {
-        long scrollSpawnMs = Long.MIN_VALUE;
-        float scrollWidth;
+        /** 轨道上最新投放的滚动弹幕（可能已离开屏幕，离开后占用判断自然为真）。 */
+        Active scrollActive;
         long fixedEndMs = Long.MIN_VALUE;
     }
 
@@ -119,7 +145,11 @@ public final class DanmakuEngine {
     private float fontPx = 44f;
     private float laneHeight = 60f;
     private int laneCount = 8;
-    private float pxPerMs = 0.15f;
+    /** 用户设置对应的基准速度（px/ms）。 */
+    private float basePxPerMs = 0.15f;
+    /** 当前生效速度（px/ms），自动调速时在基准速度的 0.75×–1.5× 之间变化。 */
+    private float currentPxPerMs = 0.15f;
+    private boolean speedInitialized;
     private float gapPx = 26f;
 
     private final List<Item> items = new ArrayList<>();
@@ -127,6 +157,10 @@ public final class DanmakuEngine {
     private final List<Lane> lanes = new ArrayList<>();
     private final List<Sprite> sprites = new ArrayList<>();
     private int cursor;
+    private int lookCursor;
+    private int lookLaneCount = -1;
+    private long nextSeq;
+    private double totalTravel;
     private long lastVideoMs = -1L;
     private long dropped;
     private boolean dirtyLanes = true;
@@ -153,8 +187,13 @@ public final class DanmakuEngine {
         cfg.maxTextLength = next.maxTextLength;
         cfg.fixedDurationMs = next.fixedDurationMs;
         cfg.referenceHeightPx = next.referenceHeightPx;
+        cfg.adaptiveSpeed = next.adaptiveSpeed;
         dirtyLanes = true;
         recomputeLayout();
+        lookCursor = Math.min(lookCursor, cursor);
+        if (lookCursor < 0) {
+            lookCursor = 0;
+        }
     }
 
     public void setViewport(int w, int h) {
@@ -166,9 +205,11 @@ public final class DanmakuEngine {
         }
         width = w;
         height = h;
+        active.clear();
+        sprites.clear();
         dirtyLanes = true;
         recomputeLayout();
-        active.clear();
+        lookLaneCount = laneCount;
     }
 
     public int viewportWidth() {
@@ -180,6 +221,7 @@ public final class DanmakuEngine {
     }
 
     private void recomputeLayout() {
+        float oldFontPx = fontPx;
         fontPx = cfg.fontPx;
         if (cfg.scaleWithViewport && cfg.referenceHeightPx > 0) {
             fontPx = cfg.fontPx * (height / cfg.referenceHeightPx);
@@ -197,11 +239,40 @@ public final class DanmakuEngine {
         }
         laneCount = Math.max(1, Math.min(areaRows, fitRows));
         float durationSec = 9.0f / Math.max(0.3f, Math.min(cfg.speed, 3.0f));
-        pxPerMs = width / (durationSec * 1000f);
+        basePxPerMs = width / (durationSec * 1000f);
         gapPx = fontPx * 0.65f;
+        if (!speedInitialized) {
+            currentPxPerMs = basePxPerMs;
+            speedInitialized = true;
+        }
+        if (!cfg.adaptiveSpeed) {
+            currentPxPerMs = basePxPerMs;
+        }
+        lookLaneCount = laneCount;
+
+        // 重建轨道占用：保留在屏弹幕，避免改设置后轨道占用丢失导致重叠。
         lanes.clear();
         for (int i = 0; i < laneCount; i++) {
             lanes.add(new Lane());
+        }
+        boolean fontChanged = Math.abs(fontPx - oldFontPx) > 1e-4f;
+        for (int i = active.size() - 1; i >= 0; i--) {
+            Active a = active.get(i);
+            if (a.lane >= laneCount) {
+                active.remove(i);
+                continue;
+            }
+            if (fontChanged) {
+                a.width = widthOf(a.item);
+            }
+            Lane lane = lanes.get(a.lane);
+            if (a.fixed) {
+                if (a.endMs > lane.fixedEndMs) {
+                    lane.fixedEndMs = a.endMs;
+                }
+            } else if (lane.scrollActive == null || a.seq > lane.scrollActive.seq) {
+                lane.scrollActive = a;
+            }
         }
         dirtyLanes = false;
     }
@@ -210,7 +281,13 @@ public final class DanmakuEngine {
     public void load(List<Danmaku> list) {
         items.clear();
         active.clear();
+        sprites.clear();
         cursor = 0;
+        lookCursor = 0;
+        nextSeq = 0;
+        totalTravel = 0;
+        currentPxPerMs = basePxPerMs;
+        speedInitialized = true;
         lastVideoMs = -1L;
         dropped = 0;
         if (list == null || list.isEmpty()) {
@@ -255,12 +332,15 @@ public final class DanmakuEngine {
     /** 跳转后重新同步：清屏，并把游标移到当前时间之后的第一条。 */
     public void syncTo(long videoMs) {
         active.clear();
+        sprites.clear();
         for (Lane lane : lanes) {
-            lane.scrollSpawnMs = Long.MIN_VALUE;
-            lane.scrollWidth = 0f;
+            lane.scrollActive = null;
             lane.fixedEndMs = Long.MIN_VALUE;
         }
         cursor = lowerBound(videoMs);
+        lookCursor = cursor;
+        lookLaneCount = laneCount;
+        totalTravel = 0;
         lastVideoMs = videoMs;
     }
 
@@ -300,14 +380,23 @@ public final class DanmakuEngine {
             return;
         }
         lastVideoMs = videoMs;
-        step(videoMs);
+        step(videoMs, delta);
     }
 
-    private void step(long videoMs) {
-        // 1. 移除已经离开屏幕的
+    private void step(long videoMs, long delta) {
+        // 1. 按弹幕密度调整滚动速度
+        updateAdaptiveSpeed(videoMs, delta);
+        if (delta != 0L) {
+            totalTravel += delta * currentPxPerMs;
+        }
+
+        // 2. 移除已经离开屏幕的
         for (int i = active.size() - 1; i >= 0; i--) {
             Active a = active.get(i);
-            if (videoMs >= a.endMs) {
+            boolean done = a.fixed
+                    ? videoMs >= a.endMs
+                    : (float) (totalTravel - a.spawnTravel) >= width + a.width;
+            if (done) {
                 Active last = active.remove(active.size() - 1);
                 if (i < active.size()) {
                     active.set(i, last);
@@ -315,7 +404,7 @@ public final class DanmakuEngine {
             }
         }
 
-        // 2. 投放到期弹幕
+        // 3. 投放到期弹幕
         int maxActive = maxActiveForDensity();
         while (cursor < items.size()) {
             Item it = items.get(cursor);
@@ -324,6 +413,9 @@ public final class DanmakuEngine {
                 break;
             }
             cursor++;
+            if (lookCursor < cursor) {
+                lookCursor = cursor;
+            }
             if (active.size() >= maxActive && !isFixed(it)) {
                 dropped++;
                 continue;
@@ -333,7 +425,7 @@ public final class DanmakuEngine {
             }
         }
 
-        // 3. 生成坐标（复用 Sprite 对象，避免每帧分配）
+        // 4. 生成坐标（复用 Sprite 对象，避免每帧分配）
         for (int i = 0; i < active.size(); i++) {
             Active a = active.get(i);
             Sprite s;
@@ -343,23 +435,99 @@ public final class DanmakuEngine {
                 s = new Sprite();
                 sprites.add(s);
             }
-            float p = (videoMs - a.spawnMs) / (float) Math.max(1L, a.endMs - a.spawnMs);
             s.text = a.display;
             s.color = a.item.color;
             s.textPx = fontPx;
             s.fixed = a.fixed;
             if (a.fixed) {
                 s.x = (width - a.width) / 2f;
-            } else if (a.reverse) {
-                s.x = -a.width + (width + a.width) * p;
             } else {
-                s.x = width - (width + a.width) * p;
+                float travelled = (float) (totalTravel - a.spawnTravel);
+                if (a.reverse) {
+                    s.x = -a.width + travelled;
+                } else {
+                    s.x = width - travelled;
+                }
             }
             s.baselineY = Math.min(a.lane, laneCount - 1) * laneHeight + fontPx;
         }
         while (sprites.size() > active.size()) {
             sprites.remove(sprites.size() - 1);
         }
+    }
+
+    /**
+     * 自动调速：统计未来 {@link #ADAPT_WINDOW_MS} 内要出现的滚动弹幕，
+     * 用「它们需要的总通行时间 / 可用轨道数」估算所需速度，与基准速度做平滑混合。
+     * 稀疏时放慢（下限 0.75×），密集时加快（上限 1.5×），减少轨道占满导致的丢弹幕。
+     */
+    private void updateAdaptiveSpeed(long videoMs, long delta) {
+        float base = basePxPerMs;
+        if (!cfg.adaptiveSpeed) {
+            currentPxPerMs = base;
+            return;
+        }
+        if (lookLaneCount != laneCount) {
+            lookCursor = cursor;
+            lookLaneCount = laneCount;
+        }
+        if (lookCursor < cursor) {
+            lookCursor = cursor;
+        }
+        if (lookCursor >= items.size()) {
+            currentPxPerMs = base * SPEED_MIN_RATIO;
+            return;
+        }
+        while (lookCursor < items.size()) {
+            Item it = items.get(lookCursor);
+            long due = it.timeMs + cfg.timeOffsetMs;
+            if (due >= videoMs) {
+                break;
+            }
+            lookCursor++;
+        }
+        int count = 0;
+        float widthSum = 0f;
+        long windowEnd = videoMs + ADAPT_WINDOW_MS;
+        for (int i = lookCursor; i < items.size(); i++) {
+            Item it = items.get(i);
+            long due = it.timeMs + cfg.timeOffsetMs;
+            if (due > windowEnd) {
+                break;
+            }
+            if (isFixed(it)) {
+                continue;
+            }
+            count++;
+            widthSum += widthOf(it);
+        }
+        float target;
+        if (count <= 0 || laneCount <= 0) {
+            target = base * SPEED_MIN_RATIO;
+        } else {
+            float avgW = widthSum / count;
+            float ratePerSec = count * 1000f / ADAPT_WINDOW_MS;
+            // 需要的速度（px/s）换算成 px/ms，才能和 base 比较
+            float needed = ratePerSec * (avgW + gapPx) / laneCount / 1000f;
+            target = clamp(needed, base * SPEED_MIN_RATIO, base * SPEED_MAX_RATIO);
+        }
+        if (delta > 0L) {
+            float alpha = 1f - (float) Math.exp(-delta / ADAPT_TAU_MS);
+            currentPxPerMs += (target - currentPxPerMs) * alpha;
+        }
+        currentPxPerMs = clamp(currentPxPerMs, base * SPEED_MIN_RATIO, base * SPEED_MAX_RATIO);
+    }
+
+    /** 弹幕显示文本的宽度，按字号缓存。 */
+    private float widthOf(Item it) {
+        if (it.widthCache > 0f && it.widthFontPx == fontPx) {
+            return it.widthCache;
+        }
+        String display = it.repeat > 1 ? it.text + " ×" + it.repeat : it.text;
+        float w = Math.max(1f, measurer.measure(display, fontPx));
+        it.widthCache = w;
+        it.widthFontPx = fontPx;
+        return w;
     }
 
     private int maxActiveForDensity() {
@@ -386,7 +554,7 @@ public final class DanmakuEngine {
             return false;
         }
         String display = it.repeat > 1 ? it.text + " ×" + it.repeat : it.text;
-        float w = Math.max(1f, measurer.measure(display, fontPx));
+        float w = widthOf(it);
         if (w > width * 1.6f) {
             return false;
         }
@@ -406,15 +574,9 @@ public final class DanmakuEngine {
             a.endMs = nowMs + cfg.fixedDurationMs;
             lanes.get(lane).fixedEndMs = Math.max(lanes.get(lane).fixedEndMs, a.endMs);
         } else {
-            long travel;
-            if (a.reverse) {
-                travel = (long) ((width + w) / pxPerMs);
-            } else {
-                travel = (long) ((width + w) / pxPerMs);
-            }
-            a.endMs = nowMs + travel;
-            lanes.get(lane).scrollSpawnMs = nowMs;
-            lanes.get(lane).scrollWidth = w;
+            a.spawnTravel = totalTravel;
+            a.seq = ++nextSeq;
+            lanes.get(lane).scrollActive = a;
         }
         active.add(a);
         return true;
@@ -442,16 +604,14 @@ public final class DanmakuEngine {
         if (lane.fixedEndMs > nowMs) {
             return false;
         }
-        if (lane.scrollSpawnMs == Long.MIN_VALUE) {
+        Active prev = lane.scrollActive;
+        if (prev == null) {
             return true;
         }
-        long elapsed = nowMs - lane.scrollSpawnMs;
-        if (elapsed < 0) {
-            return false;
-        }
-        // 上一条的尾巴必须已经离开右边缘，且新弹幕不会追上它
-        float travelled = elapsed * pxPerMs;
-        return travelled >= lane.scrollWidth + gapPx;
+        // 上一条的尾巴必须已经离开右边缘，且新弹幕不会追上它。
+        // 用累计位移判断，自动调速改变速度时依然成立。
+        double travelled = totalTravel - prev.spawnTravel;
+        return travelled >= prev.width + gapPx;
     }
 
     public int size() {
@@ -462,6 +622,7 @@ public final class DanmakuEngine {
     public int laneCount() {
         return laneCount;
     }
+
     public Sprite spriteAt(int index) {
         return sprites.get(index);
     }
@@ -472,6 +633,7 @@ public final class DanmakuEngine {
         s.dropped = (int) Math.min(Integer.MAX_VALUE, dropped);
         s.active = active.size();
         s.currentIndex = cursor;
+        s.speedFactor = basePxPerMs > 0f ? currentPxPerMs / basePxPerMs : 1f;
         return s;
     }
 
@@ -480,8 +642,7 @@ public final class DanmakuEngine {
         active.clear();
         sprites.clear();
         for (Lane lane : lanes) {
-            lane.scrollSpawnMs = Long.MIN_VALUE;
-            lane.scrollWidth = 0f;
+            lane.scrollActive = null;
             lane.fixedEndMs = Long.MIN_VALUE;
         }
     }
